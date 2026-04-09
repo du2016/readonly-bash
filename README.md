@@ -45,6 +45,7 @@ readonly-bash 的做法：
 
 - Linux 内核 3.10+
 - root 权限
+- libcap 开发库（`-S` 功能需要）：`yum install libcap-devel` 或 `apt install libcap-dev`
 
 ## 编译安装
 
@@ -99,7 +100,7 @@ bash: /tmp/x: Read-only file system
 | `-n, --net` | 同时创建独立的网络命名空间 |
 | `-i, --ipc` | 同时创建独立的 IPC 命名空间 |
 | `-s, --seccomp` | 启用 seccomp 过滤器，禁止 kill/ptrace/reboot/模块加载等危险系统调用 |
-| `-S, --keep-root` | 不降权，保持 root 身份运行（可读取 /root 等受限目录）。必须配合 `-s` 使用 |
+| `-S, --keep-root` | 保持文件读取权限（通过 DAC_READ_SEARCH capability），可读取 /root 等受限目录。必须配合 `-s` 使用 |
 | `-h, --help` | 显示帮助信息 |
 
 ## 适用场景
@@ -137,7 +138,7 @@ readonly-bash 提供多层隔离保护，以下是各参数组合的防护范围
 | 内核密钥环操作 | `-s` seccomp 拦截 keyctl/add_key/request_key |
 | LD_PRELOAD 等环境变量注入 | 启动时主动清理危险环境变量 |
 | 子进程提权 | PR_SET_NO_NEW_PRIVS 阻止 |
-| fork 炸弹 / 进程数耗尽 | `-s` 启用时自动设置 RLIMIT_NPROC=256, RLIMIT_NOFILE=1024 |
+| fork 炸弹 / 进程数耗尽 | `-s -S` 模式下降回真实 uid，RLIMIT_NPROC=256 由内核强制执行 |
 | 内存资源耗尽 | `-s` 启用时自动设置 RLIMIT_AS=2GB，防止触发 OOM killer |
 | 裸设备读取（/dev/sda、/dev/mem 等） | `-s` 启用时自动将危险设备文件 bind mount 为 /dev/null。注意：`fdisk -l`、`blkid` 等需要直接读块设备头部的命令会受影响，但 `df -h`、`du -sh`、`lsblk` 等常用磁盘统计命令不受影响 |
 | /proc/sysrq-trigger、/proc/kcore | `-s` 启用时自动 bind mount 为 /dev/null |

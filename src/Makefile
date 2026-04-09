@@ -1,5 +1,5 @@
 TARGET = readonly-bash
-LIBS = -lm
+LIBS = -lm -lcap
 CC = gcc
 CFLAGS = -g -Wall -std=c99
 

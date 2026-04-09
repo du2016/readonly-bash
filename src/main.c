@@ -29,6 +29,8 @@
 #include <sys/syscall.h>
 #include <sys/resource.h>
 #include <dirent.h>
+#include <linux/capability.h>
+#include <sys/capability.h>
 
 extern int pivot_root(const char *, const char *);
 
@@ -434,15 +436,56 @@ int run_readonly(nsroot_args *args) {
       }
     }
   } else {
-    // Keep root: elevate real uid/gid to root (we have euid=0 from setuid bit)
-    if(setgid(0)) {
-      fail("setgid(0) for keep-root");
+    // Keep-root mode: drop to real uid but retain DAC_READ_SEARCH capability.
+    // This allows reading all files (like root) while keeping uid non-zero
+    // so that RLIMIT_NPROC is enforced by the kernel (root ignores nproc).
+
+    // First, set the keep-caps flag so capabilities survive uid change
+    if(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0)) {
+      fail("prctl(PR_SET_KEEPCAPS)");
     }
-    if(setuid(0)) {
-      fail("setuid(0) for keep-root");
+
+    // Drop supplementary groups
+    if(setgroups(0, NULL)) {
+      fail("setgroups for keep-root");
     }
-    fprintf(stderr, "\033[1;33m[readonly-bash] Running as root (--keep-root). "
-            "Seccomp will restrict dangerous syscalls.\033[0m\n");
+
+    // Drop to real uid/gid (capabilities are preserved due to KEEPCAPS)
+    if(setgid(real_gid)) {
+      fail("setgid for keep-root");
+    }
+    if(setuid(real_uid)) {
+      fail("setuid for keep-root");
+    }
+
+    // Now set only the capabilities we need: DAC_READ_SEARCH
+    // This bypasses file read permission checks and directory traverse checks
+    cap_t caps = cap_init();
+    if(caps == NULL) {
+      fail("cap_init");
+    }
+    cap_value_t cap_list[] = { CAP_DAC_READ_SEARCH };
+    if(cap_set_flag(caps, CAP_EFFECTIVE, 1, cap_list, CAP_SET)) {
+      fail("cap_set_flag(EFFECTIVE)");
+    }
+    if(cap_set_flag(caps, CAP_PERMITTED, 1, cap_list, CAP_SET)) {
+      fail("cap_set_flag(PERMITTED)");
+    }
+    if(cap_set_flag(caps, CAP_INHERITABLE, 1, cap_list, CAP_SET)) {
+      fail("cap_set_flag(INHERITABLE)");
+    }
+    if(cap_set_proc(caps)) {
+      fail("cap_set_proc");
+    }
+    cap_free(caps);
+
+    // Set ambient capability so it survives execvp into bash
+    if(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_DAC_READ_SEARCH, 0, 0)) {
+      fail("prctl(PR_CAP_AMBIENT_RAISE)");
+    }
+
+    fprintf(stderr, "\033[1;33m[readonly-bash] Running as uid %d with DAC_READ_SEARCH capability (--keep-root). "
+            "Can read all files. Seccomp will restrict dangerous syscalls.\033[0m\n", real_uid);
   }
 
   // Clear dangerous environment variables

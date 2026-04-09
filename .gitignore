@@ -1,2 +1,2 @@
-nsroot
-*.o
+src/*.o
+src/readonly-bash

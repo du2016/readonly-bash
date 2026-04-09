@@ -9,6 +9,8 @@ default: $(TARGET)
 all: default
 install: default
 	cp $(TARGET) /usr/local/bin/$(TARGET)
+	chown root:root /usr/local/bin/$(TARGET)
+	chmod u+s /usr/local/bin/$(TARGET)
 
 OBJECTS = $(patsubst %.c, %.o, $(wildcard *.c))
 HEADERS = $(wildcard *.h)

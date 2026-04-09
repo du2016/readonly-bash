@@ -22,6 +22,13 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <grp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <linux/seccomp.h>
+#include <linux/filter.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#include <dirent.h>
 
 extern int pivot_root(const char *, const char *);
 
@@ -47,6 +54,13 @@ OPTION:\n\
                          for details.\n\
   -n   --net             Create a new network namespace.\n\
   -i   --ipc             Create a new IPC namespace.\n\
+  -s   --seccomp         Apply seccomp filter to block dangerous syscalls\n\
+                         (kill, ptrace, reboot, module loading, etc.).\n\
+                         Useful when running as root to prevent signal-based\n\
+                         attacks while keeping full read access.\n\
+  -S   --keep-root       Do not drop root privileges after setup. Allows\n\
+                         reading all files (e.g. /root, /etc/shadow).\n\
+                         Must be used with -s (seccomp) for safety.\n\
   -h,  --help\n\
 \n\
 If no COMMAND is given, run '${SHELL} -i' (default: '%s -i')\n\
@@ -54,6 +68,7 @@ If no COMMAND is given, run '${SHELL} -i' (default: '%s -i')\n\
 Examples:\n\
     %s -R / /bin/bash          # Enter current root as fully read-only\n\
     %s -R -n / /bin/bash       # Read-only with network isolation\n\
+    %s -R -n -i -s / /bin/bash # Full isolation for AIOps (recommended)\n\
 \n\
 ";
 
@@ -70,7 +85,7 @@ char *default_shell() {
 }
 
 void print_usage(char *exec_name) {
-  printf(usage_string, exec_name, exec_name, default_shell(), exec_name, exec_name);
+  printf(usage_string, exec_name, exec_name, default_shell(), exec_name, exec_name, exec_name);
 }
 
 #define STACK_SIZE (1024*1024)
@@ -101,6 +116,8 @@ struct args {
   bool read_only_root;
   bool read_only_all;
   bool keep_old_root;
+  bool seccomp;
+  bool keep_root;
 };
 
 mount_args define_bind_mount(char *source, char *target) {
@@ -220,6 +237,148 @@ void remount_all_readonly() {
 }
 
 /*
+ * Mask dangerous device files by bind-mounting /dev/null over them.
+ * This prevents root from reading raw disk data (/dev/sda etc.),
+ * physical memory (/dev/mem, /dev/kmem), or I/O ports (/dev/port).
+ * Must be called BEFORE remount_all_readonly() since bind mount requires rw.
+ */
+void mask_dangerous_devices() {
+  // Static list of known dangerous devices
+  const char *dangerous_devices[] = {
+    "/dev/mem", "/dev/kmem", "/dev/port",
+    "/dev/kcore",
+    "/proc/sysrq-trigger",
+    "/proc/kcore",
+    NULL
+  };
+
+  for(int i = 0; dangerous_devices[i] != NULL; i++) {
+    struct stat st;
+    if(stat(dangerous_devices[i], &st) == 0) {
+      if(mount("/dev/null", dangerous_devices[i], NULL, MS_BIND, NULL)) {
+        fprintf(stderr, "Warning: could not mask %s: %s\n",
+                dangerous_devices[i], strerror(errno));
+      }
+    }
+  }
+
+  // Mask all block devices in /dev (sda, sdb, vda, nvme*, etc.)
+  DIR *dev_dir = opendir("/dev");
+  if(dev_dir == NULL) return;
+
+  struct dirent *entry;
+  char path[PATH_MAX];
+  while((entry = readdir(dev_dir)) != NULL) {
+    snprintf(path, sizeof(path), "/dev/%s", entry->d_name);
+    struct stat st;
+    if(stat(path, &st) == 0 && S_ISBLK(st.st_mode)) {
+      if(mount("/dev/null", path, NULL, MS_BIND, NULL)) {
+        fprintf(stderr, "Warning: could not mask block device %s: %s\n",
+                path, strerror(errno));
+      }
+    }
+  }
+  closedir(dev_dir);
+}
+
+/*
+ * Install a seccomp-bpf filter that blocks dangerous syscalls.
+ * Uses a blacklist approach: block kill/ptrace/reboot/module/time/swap,
+ * allow everything else. This is practical for interactive shells where
+ * a whitelist would be too fragile.
+ */
+void install_seccomp_filter() {
+  struct sock_filter filter[] = {
+    /* Load syscall number */
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+
+    /* Block signal sending (kill, tkill, tgkill) */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill,   0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_tkill,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_tgkill, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block ptrace (prevent debugging/injecting other processes) */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ptrace, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block reboot */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_reboot, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block kernel module loading/unloading */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_init_module,   0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_finit_module,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_delete_module, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block system time modification */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_settimeofday,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_settime, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block swap manipulation */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_swapon,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_swapoff, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block mount/umount (prevent remounting rw or detaching mounts) */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mount,   0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_umount2,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block namespace escape (prevent creating new namespaces or joining others) */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setns,   0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block scheduling priority manipulation (prevent starving other processes) */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioprio_set,        0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sched_setscheduler, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setpriority,       0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block kernel keyring access */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_keyctl,       0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_add_key,      0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_request_key,  0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Block eBPF program loading */
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_bpf,          0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+
+    /* Allow everything else */
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+
+  struct sock_fprog prog = {
+    .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+    .filter = filter,
+  };
+
+  if(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) {
+    fail("prctl(NO_NEW_PRIVS)");
+  }
+
+  if(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) {
+    fail("prctl(SECCOMP)");
+  }
+}
+
+/*
  * SR_BIND_READONLY mode: uses unshare() instead of clone().
  * Much simpler - just unshare mount namespace, remount everything ro, exec.
  */
@@ -241,28 +400,49 @@ int run_readonly(nsroot_args *args) {
     fail("make mounts private");
   }
 
+  // Mask dangerous device files before going read-only
+  mask_dangerous_devices();
+
   // Remount everything read-only
   remount_all_readonly();
 
-  // Drop privileges BEFORE exec - critical for setuid safety
-  // Clear supplementary groups first
-  if(real_uid != 0) {
-    if(setgroups(0, NULL)) {
-      fail("setgroups to clear supplementary groups");
+  // -S (keep-root) requires -s (seccomp) for safety
+  if(args->keep_root && !args->seccomp) {
+    fprintf(stderr, "Error: --keep-root (-S) requires --seccomp (-s) for safety.\n");
+    exit(1);
+  }
+
+  if(!args->keep_root) {
+    // Drop privileges BEFORE exec - critical for setuid safety
+    // Clear supplementary groups first
+    if(real_uid != 0) {
+      if(setgroups(0, NULL)) {
+        fail("setgroups to clear supplementary groups");
+      }
     }
-  }
-  if(setgid(real_gid)) {
-    fail("setgid to drop privileges");
-  }
-  if(setuid(real_uid)) {
-    fail("setuid to drop privileges");
-  }
-  // Verify privileges were actually dropped
-  if(real_uid != 0) {
-    if(getuid() == 0 || geteuid() == 0 || getgid() == 0 || getegid() == 0) {
-      fprintf(stderr, "Error: failed to fully drop root privileges\n");
-      exit(1);
+    if(setgid(real_gid)) {
+      fail("setgid to drop privileges");
     }
+    if(setuid(real_uid)) {
+      fail("setuid to drop privileges");
+    }
+    // Verify privileges were actually dropped
+    if(real_uid != 0) {
+      if(getuid() == 0 || geteuid() == 0 || getgid() == 0 || getegid() == 0) {
+        fprintf(stderr, "Error: failed to fully drop root privileges\n");
+        exit(1);
+      }
+    }
+  } else {
+    // Keep root: elevate real uid/gid to root (we have euid=0 from setuid bit)
+    if(setgid(0)) {
+      fail("setgid(0) for keep-root");
+    }
+    if(setuid(0)) {
+      fail("setuid(0) for keep-root");
+    }
+    fprintf(stderr, "\033[1;33m[readonly-bash] Running as root (--keep-root). "
+            "Seccomp will restrict dangerous syscalls.\033[0m\n");
   }
 
   // Clear dangerous environment variables
@@ -284,6 +464,27 @@ int run_readonly(nsroot_args *args) {
   // Set PS1 directly and launch bash with --norc --noprofile to avoid
   // .bashrc writing files and overriding PS1
   setenv("PS1", "\\[\\033[1;31m\\][readonly]\\[\\033[0m\\] \\u@\\h \\w\\$ ", 1);
+
+  // Install seccomp filter if requested (must be after privilege drop)
+  if(args->seccomp) {
+    // Apply resource limits before seccomp to prevent fork bombs and fd exhaustion
+    struct rlimit nproc_limit = { .rlim_cur = 256, .rlim_max = 256 };
+    struct rlimit nofile_limit = { .rlim_cur = 1024, .rlim_max = 1024 };
+    // Limit virtual memory to 2GB to prevent OOM killer from killing production processes
+    struct rlimit as_limit = { .rlim_cur = 2UL * 1024 * 1024 * 1024, .rlim_max = 2UL * 1024 * 1024 * 1024 };
+    if(setrlimit(RLIMIT_NPROC, &nproc_limit)) {
+      fail("setrlimit(RLIMIT_NPROC)");
+    }
+    if(setrlimit(RLIMIT_NOFILE, &nofile_limit)) {
+      fail("setrlimit(RLIMIT_NOFILE)");
+    }
+    if(setrlimit(RLIMIT_AS, &as_limit)) {
+      fail("setrlimit(RLIMIT_AS)");
+    }
+
+    install_seccomp_filter();
+    fprintf(stderr, "\033[1;33m[readonly-bash] Seccomp filter active. Dangerous syscalls (kill, ptrace, reboot, etc.) are blocked.\033[0m\n");
+  }
 
   // When running setuid, only allow known safe shells
   char *cmd = args->argv[0];
@@ -468,6 +669,8 @@ int main(int argc, char *argv[], char *envp[]) {
     .old_root = "/mnt",
     .keep_old_root = false,
     .read_only_all = false,
+    .seccomp = false,
+    .keep_root = false,
   };
 
   while(1) {
@@ -482,10 +685,12 @@ int main(int argc, char *argv[], char *envp[]) {
       {"uid-map", required_argument, 0, 'M'},
       {"gid-map", required_argument, 0, 'G'},
       {"net", no_argument, 0, 'n'},
-      {"ipc", no_argument, 0, 'i'}
+      {"ipc", no_argument, 0, 'i'},
+      {"seccomp", no_argument, 0, 's'},
+      {"keep-root", no_argument, 0, 'S'}
     };
 
-    int c = getopt_long(argc, argv, "hv:o:rRkM:G:ni",
+    int c = getopt_long(argc, argv, "hv:o:rRkM:G:nisS",
                         long_options, &option_index);
     if(c == -1) break;
     switch(c) {
@@ -552,6 +757,12 @@ int main(int argc, char *argv[], char *envp[]) {
       break;
     case 'i':
       args.clone_flags |= CLONE_NEWIPC;
+      break;
+    case 's':
+      args.seccomp = true;
+      break;
+    case 'S':
+      args.keep_root = true;
       break;
     }
   }
